@@ -5,6 +5,10 @@
 <p align="center"><strong>Read text aloud with the device’s installed voices.</strong></p>
 
 <p align="center">
+  <a href="https://packagist.org/packages/surfacephp/text-to-speech"><img alt="Packagist downloads" src="https://img.shields.io/packagist/dt/surfacephp/text-to-speech?style=flat-square&amp;logo=packagist"></a>
+</p>
+
+<p align="center">
   <a href="#installation">Installation</a> ·
   <a href="#usage">Usage</a> ·
   <a href="src/TextToSpeech.php">PHP API</a> ·
