@@ -25,6 +25,9 @@ composer require surfacephp/text-to-speech
 
 Rebuild your Android app (API 33+).
 
+The iOS development backend uses AVSpeechSynthesizer. Voice availability
+depends on installed languages; rates are clamped to the system range.
+
 ## Usage
 
 Queue an English announcement at the default speed:
