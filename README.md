@@ -52,3 +52,8 @@ System speech synthesis. speak accepts a BCP 47 locale and speed and returns tru
 ## Sponsors
 
 **Fully funded by [Layeron](https://layeron.dev).** · [Open Collective](https://opencollective.com/surfacephp) · [Become a sponsor](https://github.com/SurfacePHP/surface#sponsors)
+
+
+## Desktop support
+
+Linux uses espeak-ng; macOS uses say; Windows uses System.Speech via Windows PowerShell. speak acknowledges launch. isSpeaking reports active playback or engine failure. stop interrupts the current utterance. Install the requested voice first.
