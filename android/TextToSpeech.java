@@ -7,6 +7,7 @@ import org.json.JSONException;
 import org.json.JSONObject;
 import android.speech.tts.TextToSpeech.OnInitListener;
 import android.os.Handler;
+import android.os.Looper;
 import java.util.Locale;
 
 public final class TextToSpeech implements SurfacePlugin {
@@ -30,16 +31,22 @@ public final class TextToSpeech implements SurfacePlugin {
             } else if ("isSpeaking".equals(op)) {
                 reply(done, engine != null && engine.isSpeaking(), null);
             } else if ("speak".equals(op)) {
+                if (!(p.opt("text") instanceof String) || !(p.opt("rate") instanceof Number)
+                        || (p.has("language") && !(p.opt("language") instanceof String))) {
+                    throw new IllegalArgumentException("Invalid speech arguments");
+                }
                 String text = p.getString("text"), lang = p.optString("language");
                 float rate = (float) p.getDouble("rate");
                 if (text.trim().isEmpty() || text.length() > android.speech.tts.TextToSpeech.getMaxSpeechInputLength()
-                        || !(rate >= 0.1f && rate <= 4f)) throw new IllegalArgumentException("Invalid text or rate");
+                        || text.indexOf(0) >= 0 || !(rate >= 0.1f && rate <= 4f)
+                        || (!lang.isEmpty() && (lang.length() > 47 || !lang.matches("[A-Za-z]{2,8}(-[A-Za-z0-9]{1,8})*"))))
+                    throw new IllegalArgumentException("Invalid speech arguments");
                 onHostStopped();
                 int current = generation;
-                Handler ui = new Handler(a.getMainLooper());
                 OnInitListener init = status -> ui.post(() -> {
                     if (current != generation || pending == null) return;
                     pending = null;
+                    ui.removeCallbacks(timeout);
                     try {
                         if (status != 0) throw new IllegalStateException("TTS engine unavailable");
                         if (!lang.isEmpty() && engine.setLanguage(Locale.forLanguageTag(lang)) < 0)
@@ -54,9 +61,7 @@ public final class TextToSpeech implements SurfacePlugin {
                 });
                 engine = new android.speech.tts.TextToSpeech(a.getApplicationContext(), init);
                 pending = done;
-                ui.postDelayed(() -> {
-                    if (generation == current && pending != null) onHostStopped();
-                }, 15000);
+                ui.postDelayed(timeout, 15_000);
             } else throw new IllegalArgumentException("Unknown operation");
         } catch (Exception error) {
             reply(done, null, error.toString());
@@ -65,16 +70,23 @@ public final class TextToSpeech implements SurfacePlugin {
     private android.speech.tts.TextToSpeech engine;
     private int generation;
     private Consumer<JSONObject> pending;
+    private final Handler ui = new Handler(Looper.getMainLooper());
+    private final Runnable timeout = () -> release("Speech initialization timed out");
 
-    @Override
-    public void onHostStopped() {
+    private void release(String error) {
         generation++;
-        if (pending != null) reply(pending, null, "Speech initialization interrupted");
+        ui.removeCallbacks(timeout);
+        Consumer<JSONObject> done = pending;
         pending = null;
-        if (engine != null) {
-            engine.stop();
-            engine.shutdown();
-            engine = null;
+        android.speech.tts.TextToSpeech old = engine;
+        engine = null;
+        if (old != null) {
+            try { old.stop(); } catch (RuntimeException ignored) {}
+            try { old.shutdown(); } catch (RuntimeException ignored) {}
         }
+        if (done != null) reply(done, null, error);
     }
+
+    @Override public void onHostStopped() { release("Speech initialization interrupted"); }
+    @Override public void onHostDestroyed() { onHostStopped(); }
 }

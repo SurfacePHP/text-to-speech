@@ -45,9 +45,10 @@ fn dispatch(op: &str, p: &Value) -> Reply {
     let (tx, rx) = mpsc::channel();
     let op = op.to_owned();
     let p = p.clone();
+    let session = SESSION.load(Ordering::Acquire);
     std::thread::Builder::new()
         .spawn(move || {
-            let _ = tx.send(perform(&op, &p).map_err(|e| e.to_string()));
+            let _ = tx.send(perform(&op, &p, session).map_err(|e| e.to_string()));
         })
         .map_err(|_| "cannot spawn worker")?;
     *slot = Some(Job {
@@ -60,16 +61,92 @@ fn dispatch(op: &str, p: &Value) -> Reply {
 type Outcome<T = Value> = Result<T, Box<dyn std::error::Error>>;
 
 use std::io::Write;
-use std::process::{Child, Command, Stdio};
-static CURRENT: Mutex<Option<Child>> = Mutex::new(None);
-fn perform(op: &str, p: &Value) -> Outcome {
-    let mut slot = CURRENT.lock().map_err(|_| "speech unavailable")?;
-    if let Some(child) = slot.as_mut() {
-        if let Some(status) = child.try_wait()? {
-            *slot = None;
-            if op == "isSpeaking" && !status.success() {
-                return Err("speech engine failed".into());
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+struct Playback {
+    stop: mpsc::Sender<()>,
+    worker: std::thread::JoinHandle<bool>,
+}
+
+impl Playback {
+    fn start(mut command: Command, text: String) -> Outcome<Self> {
+        let (started, ready) = mpsc::sync_channel(0);
+        let (stop, controls) = mpsc::channel();
+        let worker = std::thread::Builder::new().spawn(move || {
+            let mut child = match command
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                Ok(child) => child,
+                Err(error) => {
+                    let _ = started.send(Err(error));
+                    return false;
+                }
+            };
+            // The engine may not drain its input until playback starts. Keep
+            // cancellation responsive even when the pipe is full.
+            let mut input = child.stdin.take().unwrap();
+            let writer =
+                std::thread::Builder::new().spawn(move || input.write_all(text.as_bytes()));
+            if let Ok(writer) = writer {
+                if started.send(Ok(())).is_ok() {
+                    loop {
+                        match child.try_wait() {
+                            Ok(Some(status)) => {
+                                return status.success() && matches!(writer.join(), Ok(Ok(())));
+                            }
+                            Err(_) => break,
+                            Ok(None) => {}
+                        }
+                        if !matches!(
+                            controls.recv_timeout(Duration::from_millis(40)),
+                            Err(mpsc::RecvTimeoutError::Timeout)
+                        ) {
+                            break;
+                        }
+                    }
+                }
             }
+            let _ = child.kill();
+            let _ = child.wait();
+            false
+        })?;
+        ready.recv().map_err(|_| "cannot start speech engine")??;
+        Ok(Self { stop, worker })
+    }
+
+    fn interrupt(self) {
+        let _ = self.stop.send(());
+        let _ = self.worker.join();
+    }
+}
+
+static CURRENT: Mutex<Option<Playback>> = Mutex::new(None);
+static SESSION: AtomicU64 = AtomicU64::new(1);
+
+#[no_mangle]
+pub extern "C" fn surface_plugin_shutdown() {
+    // Invalidate requests queued on the previous PHP dispatch thread.
+    SESSION.fetch_add(1, Ordering::AcqRel);
+    *JOB.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    if let Some(playback) = CURRENT.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        playback.interrupt();
+    }
+}
+
+fn perform(op: &str, p: &Value, session: u64) -> Outcome {
+    let mut slot = CURRENT.lock().map_err(|_| "speech unavailable")?;
+    if session != SESSION.load(Ordering::Acquire) {
+        return Err("speech session closed".into());
+    }
+    if slot.as_ref().is_some_and(|p| p.worker.is_finished()) {
+        let ok = slot.take().unwrap().worker.join().unwrap_or(false);
+        if op == "isSpeaking" && !ok {
+            return Err("speech engine failed".into());
         }
     }
     if op == "isSpeaking" {
@@ -78,11 +155,10 @@ fn perform(op: &str, p: &Value) -> Outcome {
     if op != "speak" && op != "stop" {
         return Err("invalid operation".into());
     }
-    if let Some(mut child) = slot.take() {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
     if op == "stop" {
+        if let Some(playback) = slot.take() {
+            playback.interrupt();
+        }
         return Ok(json!(true));
     }
     let text = p["text"]
@@ -99,16 +175,31 @@ fn perform(op: &str, p: &Value) -> Outcome {
         .ok_or("invalid rate")?;
     let speed = (rate * 175.).round().to_string();
     #[cfg(target_os = "linux")]
-    let mut cmd = {
+    let cmd = {
+        use std::os::unix::process::CommandExt;
         let mut c = Command::new("espeak-ng");
         c.args(["--stdin", "-s", &speed]);
         if !lang.is_empty() {
             c.args(["-v", lang]);
         }
+        let parent = std::process::id();
+        // The supervisor thread lives until it reaps this engine. Linux
+        // also stops it if the app is killed during an utterance.
+        unsafe {
+            c.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::getppid() as u32 != parent {
+                    return Err(std::io::Error::from_raw_os_error(libc::EINTR));
+                }
+                Ok(())
+            });
+        }
         c
     };
     #[cfg(target_os = "macos")]
-    let mut cmd = {
+    let cmd = {
         let mut c = Command::new("/usr/bin/say");
         c.args(["-r", &speed, "-f", "-"]);
         if !lang.is_empty() {
@@ -131,7 +222,7 @@ fn perform(op: &str, p: &Value) -> Outcome {
         c
     };
     #[cfg(windows)]
-    let mut cmd = {
+    let cmd = {
         let _ = speed;
         let mut c = Command::new("powershell.exe");
         c.env("SURFACE_TTS_LANG", lang).env(
@@ -141,17 +232,18 @@ fn perform(op: &str, p: &Value) -> Outcome {
         c.args(["-NoProfile","-NonInteractive","-Command",r#"$ErrorActionPreference='Stop';Add-Type -AssemblyName System.Speech;$s=New-Object System.Speech.Synthesis.SpeechSynthesizer;$s.Rate=[int]$env:SURFACE_TTS_RATE;if($env:SURFACE_TTS_LANG){$v=$s.GetInstalledVoices()|Where-Object {$_.Enabled -and $_.VoiceInfo.Culture.Name.StartsWith($env:SURFACE_TTS_LANG,[StringComparison]::OrdinalIgnoreCase)}|Select-Object -First 1;if(!$v){exit 2};$s.SelectVoice($v.VoiceInfo.Name)};[Console]::InputEncoding=[Text.Encoding]::UTF8;$s.Speak([Console]::In.ReadToEnd())"#]);
         c
     };
-    let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::null()).spawn()?;
-    let mut stdin = child.stdin.take().ok_or("no speech input")?;
-    let data = text.to_owned();
-    std::thread::spawn(move || {
-        let _ = stdin.write_all(data.as_bytes());
-    });
-    *slot = Some(child);
+    if let Some(playback) = slot.take() {
+        playback.interrupt();
+    }
+    *slot = Some(Playback::start(cmd, text.to_owned())?);
     Ok(json!(true))
 }
 #[test]
 fn idle() {
-    assert_eq!(perform("isSpeaking", &json!({})).unwrap(), false);
-    assert!(perform("speak", &json!({"text":""})).is_err());
+    let session = SESSION.load(Ordering::Acquire);
+    assert_eq!(perform("isSpeaking", &json!({}), session).unwrap(), false);
+    assert!(perform("speak", &json!({"text":""}), session).is_err());
+    surface_plugin_shutdown();
+    assert!(perform("isSpeaking", &json!({}), session).is_err());
+    surface_plugin_shutdown();
 }
